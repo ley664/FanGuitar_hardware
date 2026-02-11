@@ -4,6 +4,14 @@
 #include <freertos/task.h>
 #include <freertos/ringbuf.h>
 
+#include <U8g2lib.h>
+#ifdef U8X8_HAVE_HW_SPI
+#include <SPI.h>
+#endif
+#ifdef U8X8_HAVE_HW_I2C
+#include <Wire.h>
+#endif
+
 // --- 配置参数 ---
 #define I2S_SAMPLE_RATE 44100   // 采样率 40kHz
 #define ADC_INPUT ADC1_CHANNEL_6 // GPIO 34
@@ -14,17 +22,31 @@
 #define SERIAL_BAUD_RATE 921600 // 串口波特率
 #define RING_BUF_SIZE (DMA_BUF_COUNT * DMA_BUF_LEN * sizeof(uint16_t)) // 环形缓冲区大小
 
+//
+
+
 /// --- 全局变量 ---
-RingbufHandle_t adc_ringbuf;
-RingbufHandle_t uart_ringbuf;
+RingbufHandle_t Medianfilter_ringbuf; // ADC 数据经过中值滤波后的环形缓冲区
+RingbufHandle_t IIR_ringbuf; // 数据经过 IIR 滤波后的环形缓冲区
+
+volatile uint16_t Original_Sample_Recode = 0; // 原始采样值显示
+volatile uint16_t Filtered_Sample_Recode = 0; // 滤波后采样值显示
+
+// --- 显示对象 ---
+U8X8_SSD1306_128X64_NONAME_HW_I2C u8x8(U8X8_PIN_NONE); 
 
 // --- 函数声明 ---
 // 初始化 I2S ADC 模式
 void setup_i2s_adc();
-// 读取 I2S 数据并进行中值滤波的任务函数
-void Task_ReadandMedianfilter(void *pvParameters);
 // 快速求 5 个数的中位数
 uint16_t fast_median_5(uint16_t a, uint16_t b, uint16_t c, uint16_t d, uint16_t e);
+
+// 读取 I2S 数据并进行中值滤波的任务函数
+void Task_ReadandMedianfilter(void *pvParameters);
+// 读取 中值滤波函数进行IIR滤波的任务函数
+void Task_IIRfilter(void *pvParameters);
+// OLED 显示任务函数
+void Task_OLEDdisplay(void *pvParameters);
 
 void setup() {
     // 开启高波特率串口
@@ -33,11 +55,21 @@ void setup() {
     // 初始化 I2S ADC
     setup_i2s_adc();
 
-    adc_ringbuf = xRingbufferCreate(RING_BUF_SIZE, RINGBUF_TYPE_BYTEBUF);
+    Medianfilter_ringbuf = xRingbufferCreate(RING_BUF_SIZE, RINGBUF_TYPE_BYTEBUF);
 
-    BaseType_t res = xTaskCreatePinnedToCore(Task_ReadandMedianfilter, "ReadAndFilter", 4096, NULL, 1, NULL, 0);
-    if (res != pdTRUE) {
-        Serial.println("Failed to create task");
+    BaseType_t res_Task_OLEDdisplay = xTaskCreatePinnedToCore(Task_OLEDdisplay, "OLED Display", 2048, NULL, 1, NULL, 1);
+    if (res_Task_OLEDdisplay != pdTRUE) {
+        Serial.println("Failed to create OLED display task");
+    }
+
+    BaseType_t res_Task_Medianfilter = xTaskCreatePinnedToCore(Task_ReadandMedianfilter, "ReadAndFilter", 4096, NULL, 5, NULL, 0);
+    if (res_Task_Medianfilter != pdTRUE) {
+        Serial.println("Failed to create median filter task");
+    }
+
+    BaseType_t res_Task_IIRfilter = xTaskCreatePinnedToCore(Task_IIRfilter, "IIR Filter", 4096, NULL, 5, NULL, 0);
+    if (res_Task_IIRfilter != pdTRUE) {
+        Serial.println("Failed to create IIR filter task");
     }
 
     Serial.println("Setup complete, starting main loop...");
@@ -51,7 +83,7 @@ void loop() {
     size_t read_size;
     // 假设你的 Buffer 总大小是 8192
     // 我们尝试一次性读取最大可能的数据
-    uint8_t *data = (uint8_t *)xRingbufferReceiveUpTo(adc_ringbuf, &read_size, 0, DMA_BUF_LEN * 2);
+    uint8_t *data = (uint8_t *)xRingbufferReceiveUpTo(Medianfilter_ringbuf, &read_size, 0, DMA_BUF_LEN * 2);
 
     if (data != NULL) {
         // 此时 read_size 就是当前缓冲区里积压的所有字节
@@ -65,7 +97,7 @@ void loop() {
         }
 
         // 处理完一定要归还！
-        vRingbufferReturnItem(adc_ringbuf, (void *)data);
+        vRingbufferReturnItem(Medianfilter_ringbuf, (void *)data);
 
 
         // 批量发送
@@ -124,12 +156,14 @@ void Task_ReadandMedianfilter(void *pvParameters)
         else
         {
             //printf("Read %d bytes from I2S\n", bytes_read);
-            //BaseType_t res = xRingbufferSend(adc_ringbuf, buffer, bytes_read, 0);
+            //BaseType_t res = xRingbufferSend(Medianfilter_ringbuf, buffer, bytes_read, 0);
+            Original_Sample_Recode = buffer[0] & 0x0FFF; // 记录第一个原始采样值用于显示
+
             for(int i = 0; i < bytes_read / 2; i++) 
             {
                 if(i == 0){
                     uint16_t val = fast_median_5(before_buffer[0], before_buffer[1], before_buffer[2], before_buffer[3], buffer[0] & 0x0FFF);
-                    BaseType_t res = xRingbufferSend(adc_ringbuf, &val, 2, 0);
+                    BaseType_t res = xRingbufferSend(Medianfilter_ringbuf, &val, 2, 0);
                     if(res != pdTRUE) {
                         // 发送失败，可能是环形缓冲区满了
                     }
@@ -137,7 +171,7 @@ void Task_ReadandMedianfilter(void *pvParameters)
 
                 if(i == 1){
                     uint16_t val = fast_median_5(before_buffer[1], before_buffer[2], before_buffer[3], buffer[0] & 0x0FFF, buffer[1] & 0x0FFF);
-                    BaseType_t res = xRingbufferSend(adc_ringbuf, &val, 2, 0);
+                    BaseType_t res = xRingbufferSend(Medianfilter_ringbuf, &val, 2, 0);
                     if(res != pdTRUE) {
                         // 发送失败，可能是环形缓冲区满了
                     }
@@ -145,7 +179,7 @@ void Task_ReadandMedianfilter(void *pvParameters)
 
                 if(i == 2){
                     uint16_t val = fast_median_5(before_buffer[2], before_buffer[3], buffer[0] & 0x0FFF, buffer[1] & 0x0FFF, buffer[2] & 0x0FFF);
-                    BaseType_t res = xRingbufferSend(adc_ringbuf, &val, 2, 0);
+                    BaseType_t res = xRingbufferSend(Medianfilter_ringbuf, &val, 2, 0);
                     if(res != pdTRUE) {
                         // 发送失败，可能是环形缓冲区满了
                     }
@@ -153,7 +187,7 @@ void Task_ReadandMedianfilter(void *pvParameters)
 
                 if(i == 3){
                     uint16_t val = fast_median_5(before_buffer[3], buffer[0] & 0x0FFF, buffer[1] & 0x0FFF, buffer[2] & 0x0FFF, buffer[3] & 0x0FFF);
-                    BaseType_t res = xRingbufferSend(adc_ringbuf, &val, 2, 0);
+                    BaseType_t res = xRingbufferSend(Medianfilter_ringbuf, &val, 2, 0);
                     if(res != pdTRUE) {
                         // 发送失败，可能是环形缓冲区满了
                     }
@@ -161,7 +195,7 @@ void Task_ReadandMedianfilter(void *pvParameters)
 
                 if(i >= 4){
                     uint16_t val = fast_median_5(buffer[i-4] & 0x0FFF, buffer[i-3] & 0x0FFF, buffer[i-2] & 0x0FFF, buffer[i-1] & 0x0FFF, buffer[i] & 0x0FFF);
-                    BaseType_t res = xRingbufferSend(adc_ringbuf, &val, 2, 0);
+                    BaseType_t res = xRingbufferSend(Medianfilter_ringbuf, &val, 2, 0);
                     if(res != pdTRUE) {
                         // 发送失败，可能是环形缓冲区满了
                     }
@@ -185,6 +219,39 @@ void Task_ReadandMedianfilter(void *pvParameters)
     }
 }
 
+void Task_OLEDdisplay(void *pvParameters)
+{
+    Wire.begin(21, 22); 
+    u8x8.begin();
+    u8x8.setFlipMode(1);
+
+    char str_buf[20];
+    size_t free_bytes;
+
+    u8x8.clearDisplay();
+    u8x8.setFont(u8x8_font_7x14B_1x2_f);
+    u8x8.printf("OLED Display\nInitialized!\n");
+    u8x8.printf("Waiting...");
+    vTaskDelay(pdMS_TO_TICKS(200));
+
+    u8x8.clearDisplay();
+    u8x8.setCursor(0, 0);
+    u8x8.printf("Freq:\nSample:\nFilter:\n");
+
+    char str[10]; // 用于存储显示字符串
+
+    while (1)
+    {
+        u8x8.drawString(8, 0, "44100");
+        sprintf(str, "%4u", Original_Sample_Recode);
+        u8x8.drawString(9, 2, str); // 显示原始采样值
+        sprintf(str, "%4u", Filtered_Sample_Recode);
+        u8x8.drawString(9, 4, str); // 显示滤波后采样值
+
+        vTaskDelay(pdMS_TO_TICKS(200));
+    }
+}
+
 
 uint16_t fast_median_5(uint16_t a, uint16_t b, uint16_t c, uint16_t d, uint16_t e) {
     // 简单的宏：如果 a > b 就交换
@@ -202,65 +269,3 @@ uint16_t fast_median_5(uint16_t a, uint16_t b, uint16_t c, uint16_t d, uint16_t 
     
     return c; // 此时 c 必定是中位数
 }
-
-/*****
-#define ADC_PIN 2          // ADC 通道 (GPIO2)
-#define BAUD_RATE 921600    // 最高USART速率
-#define SAMPLE_RATE 48000   // 采样率
-
-portMUX_TYPE timerMux = portMUX_INITIALIZER_UNLOCKED; //互斥锁
-volatile int interruptCounter = 0;
-
-void IRAM_ATTR onTimer();
-
-void setup() {
-  // 初始化高速串口
-  Serial.begin(BAUD_RATE);
-  
-  // 配置ADC属性
-  analogSetAttenuation(ADC_11db);
-  analogReadResolution(12);
-  
-  //配置定时器
-  hw_timer_t * timer = NULL;
-  uint16_t Divider_Num = 80;
-  timer = timerBegin(0, Divider_Num, true); // 设置分频数
-  timerAttachInterrupt(timer, &onTimer, true);// 绑定ISR
-  timerAlarmWrite(timer, 10, true); // 设置自动装填
-  timerAlarmEnable(timer);
-
-  // 配置GPIO
-  pinMode(ADC_PIN, INPUT);
-}
-
-void loop() {
-  while(interruptCounter)
-  {
-    // 读取原始 12-bit 数值
-    int rawValue = analogRead(ADC_PIN);
-
-    // 数据打包发送方案 (2 字节方案)
-    // 将 12 位整数拆分为两个 6 位字节发送
-    // 格式：highByte[高6位 + b00] lowByte[低6位 + b01]
-    uint8_t highByte = (rawValue >> 6) & 0x3F;
-    highByte = (highByte << 2) | 0x00;
-    uint8_t lowByte = rawValue & 0x3F;
-    lowByte = (lowByte << 2) | 0x01;
-
-    // 连续发送两个字节 大端模式 大端先行
-    Serial.write(highByte);
-    Serial.write(lowByte);
-
-    interruptCounter =0 ;
-  }
-}
-
-// 中断服务函数ISR
-void IRAM_ATTR onTimer() {
-    portENTER_CRITICAL_ISR(&timerMux);   // Lock
-    
-    interruptCounter =1;
-
-    portEXIT_CRITICAL_ISR(&timerMux);    // Unlock
-}
-****/
