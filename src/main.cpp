@@ -16,14 +16,12 @@
 #define I2S_SAMPLE_RATE 44100   // 采样率 40kHz
 #define ADC_INPUT ADC1_CHANNEL_6 // GPIO 34
 #define ADC_INPUT_PIN 34           // GPIO 34 对应 ADC1_CHANNEL_6
+#define KEY_PIN 35              // 按键引脚 GPIO 15
 #define I2S_NUM I2S_NUM_0
 #define DMA_BUF_COUNT 4         // DMA 缓冲区数量
 #define DMA_BUF_LEN 1024         // 每个缓冲区的大小（采样点数）
 #define SERIAL_BAUD_RATE 921600 // 串口波特率
 #define RING_BUF_SIZE (DMA_BUF_COUNT * DMA_BUF_LEN * sizeof(uint16_t)) // 环形缓冲区大小
-
-//
-
 
 /// --- 全局变量 ---
 RingbufHandle_t Medianfilter_ringbuf; // ADC 数据经过中值滤波后的环形缓冲区
@@ -31,6 +29,8 @@ RingbufHandle_t IIR_ringbuf; // 数据经过 IIR 滤波后的环形缓冲区
 
 volatile uint16_t Original_Sample_Recode = 0; // 原始采样值显示
 volatile uint16_t Filtered_Sample_Recode = 0; // 滤波后采样值显示
+
+volatile bool g_isPressed = false; // 按键状态标志
 
 // --- 显示对象 ---
 U8X8_SSD1306_128X64_NONAME_HW_I2C u8x8(U8X8_PIN_NONE); 
@@ -44,9 +44,11 @@ uint16_t fast_median_5(uint16_t a, uint16_t b, uint16_t c, uint16_t d, uint16_t 
 // 读取 I2S 数据并进行中值滤波的任务函数
 void Task_ReadandMedianfilter(void *pvParameters);
 // 读取 中值滤波函数进行IIR滤波的任务函数
-void Task_IIRfilter(void *pvParameters);
+//void Task_IIRfilter(void *pvParameters);
 // OLED 显示任务函数
 void Task_OLEDdisplay(void *pvParameters);
+// 按键处理任务函数
+void Task_KeyPress(void *pvParameters);
 
 void setup() {
     // 开启高波特率串口
@@ -56,6 +58,11 @@ void setup() {
     setup_i2s_adc();
 
     Medianfilter_ringbuf = xRingbufferCreate(RING_BUF_SIZE, RINGBUF_TYPE_BYTEBUF);
+    
+    BaseType_t res_Task_KeyPress = xTaskCreatePinnedToCore(Task_KeyPress, "Key Press", 1024, NULL, 2, NULL, 1);
+    if (res_Task_KeyPress != pdTRUE) {
+        Serial.println("Failed to create key press task");
+    }
 
     BaseType_t res_Task_OLEDdisplay = xTaskCreatePinnedToCore(Task_OLEDdisplay, "OLED Display", 2048, NULL, 1, NULL, 1);
     if (res_Task_OLEDdisplay != pdTRUE) {
@@ -67,10 +74,10 @@ void setup() {
         Serial.println("Failed to create median filter task");
     }
 
-    BaseType_t res_Task_IIRfilter = xTaskCreatePinnedToCore(Task_IIRfilter, "IIR Filter", 4096, NULL, 5, NULL, 0);
-    if (res_Task_IIRfilter != pdTRUE) {
-        Serial.println("Failed to create IIR filter task");
-    }
+    // BaseType_t res_Task_IIRfilter = xTaskCreatePinnedToCore(Task_IIRfilter, "IIR Filter", 4096, NULL, 5, NULL, 0);
+    // if (res_Task_IIRfilter != pdTRUE) {
+    //     Serial.println("Failed to create IIR filter task");
+    // }
 
     Serial.println("Setup complete, starting main loop...");
 }
@@ -99,9 +106,17 @@ void loop() {
         // 处理完一定要归还！
         vRingbufferReturnItem(Medianfilter_ringbuf, (void *)data);
 
-
+        if (g_isPressed) {
+            // 按下时：发送实际采样的数据
+            Serial.write(tx_buffer, read_size);
+        } else {
+            // 不按时：发送相同大小的 0
+            // 使用 memset 将 tx_buffer 内部所有字节设为 0
+            memset(tx_buffer, 0, read_size); 
+            Serial.write(tx_buffer, read_size);
+        }
         // 批量发送
-        Serial.write(tx_buffer, read_size);
+        //Serial.write(tx_buffer, read_size);
     }
 }
 
@@ -219,6 +234,32 @@ void Task_ReadandMedianfilter(void *pvParameters)
     }
 }
 
+void Task_KeyPress(void *pvParameters) {
+    pinMode(KEY_PIN, INPUT_PULLUP);
+    
+    // 局部变量用于简单的软件消抖
+    bool lastState = HIGH; 
+
+    while (1) {
+        // 读取原始电平
+        int rawState = digitalRead(KEY_PIN);
+
+        // 逻辑：因为是 INPUT_PULLUP，低电平(LOW)表示闭合（按下）
+        if (rawState == LOW) {
+            // 简单消抖
+            vTaskDelay(pdMS_TO_TICKS(5));
+            if (digitalRead(KEY_PIN) == LOW) {
+                g_isPressed = true;
+            }
+            } else {
+                g_isPressed = false;
+            }
+
+        // 降低 CPU 占用，每 20ms 扫一次
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+}
+
 void Task_OLEDdisplay(void *pvParameters)
 {
     Wire.begin(21, 22); 
@@ -245,8 +286,13 @@ void Task_OLEDdisplay(void *pvParameters)
         u8x8.drawString(8, 0, "44100");
         sprintf(str, "%4u", Original_Sample_Recode);
         u8x8.drawString(9, 2, str); // 显示原始采样值
-        sprintf(str, "%4u", Filtered_Sample_Recode);
-        u8x8.drawString(9, 4, str); // 显示滤波后采样值
+        if(g_isPressed) {
+            u8x8.drawString(9, 4, "ON "); // 显示按键状态
+        } else {
+            u8x8.drawString(9, 4, "OFF"); // 显示按键状态
+        }
+        // sprintf(str, "%4u", Filtered_Sample_Recode);
+        // u8x8.drawString(9, 4, str); // 显示滤波后采样值
 
         vTaskDelay(pdMS_TO_TICKS(200));
     }
